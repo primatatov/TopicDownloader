@@ -7,6 +7,9 @@ import asyncio
 from datetime import datetime, timezone
 import python_socks
 from telethon import TelegramClient
+import ctypes
+import shutil
+import ctypes
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, 'config.json')
@@ -37,6 +40,7 @@ with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
 
 API_ID = int(config['api_id'])
 API_HASH = str(config['api_hash'])
+WORKERS = int(config['workers'])
 
 proxy_cfg = config.get('proxy')
 proxy_arg = None
@@ -44,6 +48,35 @@ proxy_arg = None
 NEED_FILES_PATH = os.path.join(BASE_DIR, 'need_files.txt')
 CATALOG_PATH = os.path.join(BASE_DIR, 'scanned_files.txt')
 DOWNLOAD_DIR = str(config['download_dir'])
+
+def get_filesystem_name(path: str) -> str:
+    """Возвращает имя файловой системы раздела в Windows (например, 'NTFS', 'exFAT', 'FAT32')."""
+    if os.name != 'nt':
+        return ''
+    drive, _ = os.path.splitdrive(os.path.abspath(path))
+    if not drive:
+        return ''
+    fs_name_buf = ctypes.create_unicode_buffer(261)
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(
+        ctypes.c_wchar_p(drive + '\\'),
+        None,
+        0,
+        None,
+        None,
+        None,
+        fs_name_buf,
+        ctypes.sizeof(fs_name_buf)
+    )
+    return fs_name_buf.value.upper() if ok else ''
+
+FS_NAME = get_filesystem_name(DOWNLOAD_DIR)
+TEMP_DIR = os.path.join(BASE_DIR, '_temp_downloads')
+USE_TEMP_DIR = FS_NAME in ('EXFAT', 'FAT32', 'FAT')
+
+if USE_TEMP_DIR:
+    os.makedirs(TEMP_DIR, exist_ok=True)
+    print(f'Диск назначения имеет ФС {FS_NAME} ({DOWNLOAD_DIR}). Временная закачка в: {TEMP_DIR}')
+    
 raw_chat = config['chat']
 if isinstance(raw_chat, str) and raw_chat.lstrip('-').isdigit():
     CHAT = int(raw_chat)
@@ -139,11 +172,13 @@ def make_progress_callback(filename: str, initial_offset: int = 0):
 
     return callback
 
-async def download_needed(needed_files: set[str]) -> int:
+async def download_needed(needed_files: list[str]) -> int:
     """Находит и скачивает файлы из need_files.txt через поиск по каналу."""
     downloaded = 0
     i = 0
     count = len(needed_files)
+    work_dir = TEMP_DIR if USE_TEMP_DIR else DOWNLOAD_DIR
+
     for target_name in needed_files:
         i += 1
         filepath = os.path.join(DOWNLOAD_DIR, target_name)
@@ -159,7 +194,7 @@ async def download_needed(needed_files: set[str]) -> int:
                 break
 
         if found_msg:
-            temp_path = filepath + '.part'
+            temp_path = os.path.join(work_dir, target_name + '.part')
             action = '[Докачка]' if os.path.exists(temp_path + '.json') else '[Скачивание]'
             print(f'{i}/{count} {action} {target_name}')
 
@@ -167,10 +202,16 @@ async def download_needed(needed_files: set[str]) -> int:
                 client,
                 found_msg,
                 temp_path,
-                workers=6
+                workers=WORKERS
             )
             sys.stdout.write('\n')
-            os.replace(temp_path, filepath)
+
+            if USE_TEMP_DIR:
+                print(f'Копирование на съёмный диск -> {filepath}...')
+                shutil.move(temp_path, filepath)
+            else:
+                os.replace(temp_path, filepath)
+
             downloaded += 1
         else:
             print(f'{i}/{count} [Не найден документ для скачивания] {target_name}')
